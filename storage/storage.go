@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	storagecache "r2/storage_cache"
 	"strings"
 	"time"
 
@@ -77,6 +78,7 @@ type Client struct {
 	presignClient   *s3.PresignClient
 	bucket          string
 	maxStorageBytes int64
+	cache           *storagecache.Store
 }
 
 func New(ctx context.Context, cfg StorageConfig) (*Client, error) {
@@ -113,6 +115,7 @@ func New(ctx context.Context, cfg StorageConfig) (*Client, error) {
 		presignClient:   s3.NewPresignClient(s3Client),
 		bucket:          cfg.BucketName,
 		maxStorageBytes: maxStorage,
+		cache:           storagecache.NewStore(),
 	}, nil
 }
 
@@ -160,6 +163,8 @@ func (c *Client) Upload(ctx context.Context, key string, body io.Reader, opts []
 		return nil, fmt.Errorf("gagal upload (%s): %w", key, err)
 	}
 
+	c.cache.InvalidateBucket(c.bucket)
+
 	return &UploadResult{
 		Key:            key,
 		ETag:           strings.Trim(aws.ToString(out.ETag), `"`),
@@ -175,91 +180,104 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return fmt.Errorf("gagal hapus (%s): %w", key, err)
 	}
+	c.cache.InvalidateBucket(c.bucket)
 	return nil
 }
 
 func (c *Client) Get(ctx context.Context, key string, expires time.Duration) (*GetResult, error) {
-	head, err := c.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket:       aws.String(c.bucket),
-		Key:          aws.String(key),
-		ChecksumMode: types.ChecksumModeEnabled,
+	resKey := fmt.Sprintf("get:%s", key)
+	ttl := max(expires/2, 5*time.Second)
+
+	return storagecache.GetOrLoad(ctx, c.cache, c.bucket, resKey, ttl, func() (*GetResult, error) {
+		head, err := c.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket:       aws.String(c.bucket),
+			Key:          aws.String(key),
+			ChecksumMode: types.ChecksumModeEnabled,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("gagal mengambil metadata file (%s): %w", key, err)
+		}
+
+		req, err := c.presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
+			Bucket:       aws.String(c.bucket),
+			Key:          aws.String(key),
+			ChecksumMode: types.ChecksumModeEnabled,
+		}, s3.WithPresignExpires(expires))
+		if err != nil {
+			return nil, fmt.Errorf("gagal generate URL: %w", err)
+		}
+
+		return &GetResult{
+			Key:            key,
+			URL:            req.URL,
+			ChecksumSHA256: aws.ToString(head.ChecksumSHA256),
+		}, nil
 	})
-	if err != nil {
-		return nil, fmt.Errorf("gagal mengambil metadata file (%s): %w", key, err)
-	}
-
-	req, err := c.presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
-		Bucket:       aws.String(c.bucket),
-		Key:          aws.String(key),
-		ChecksumMode: types.ChecksumModeEnabled,
-	}, s3.WithPresignExpires(expires))
-	if err != nil {
-		return nil, fmt.Errorf("gagal generate URL: %w", err)
-	}
-
-	return &GetResult{
-		Key:            key,
-		URL:            req.URL,
-		ChecksumSHA256: aws.ToString(head.ChecksumSHA256),
-	}, nil
 }
 
 func (c *Client) List(ctx context.Context, bucketName, prefix string, expires time.Duration) ([]FileItem, error) {
+
 	targetBucket := c.bucket
-	if strings.TrimSpace(bucketName) != "" {
-		targetBucket = strings.TrimSpace(bucketName)
+	if bucketName != "" {
+		targetBucket = bucketName
 	}
 
-	input := &s3.ListObjectsV2Input{
-		Bucket: aws.String(targetBucket),
-	}
-	if prefix != "" {
-		input.Prefix = aws.String(prefix)
-	}
+	resKey := fmt.Sprintf("list:%s:%s", targetBucket, prefix)
+	ttl := max(expires/2, 5*time.Second)
 
-	var results []FileItem
-	paginator := s3.NewListObjectsV2Paginator(c.s3Client, input)
+	return storagecache.GetOrLoad(ctx, c.cache, targetBucket, resKey, ttl, func() ([]FileItem, error) {
 
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("gagal list object: %w", err)
+		input := &s3.ListObjectsV2Input{
+			Bucket: aws.String(targetBucket),
+		}
+		if prefix != "" {
+			input.Prefix = aws.String(prefix)
 		}
 
-		for _, obj := range page.Contents {
-			key := aws.ToString(obj.Key)
-			if strings.HasSuffix(key, "/") {
-				continue
-			}
+		var results []FileItem
+		paginator := s3.NewListObjectsV2Paginator(c.s3Client, input)
 
-			var checksum string
-			if head, err := c.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket:       aws.String(targetBucket),
-				Key:          aws.String(key),
-				ChecksumMode: types.ChecksumModeEnabled,
-			}); err == nil {
-				checksum = aws.ToString(head.ChecksumSHA256)
-			}
-
-			req, err := c.presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
-				Bucket: aws.String(targetBucket),
-				Key:    aws.String(key),
-			}, s3.WithPresignExpires(expires))
+		for paginator.HasMorePages() {
+			page, err := paginator.NextPage(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("gagal generate URL (%s): %w", key, err)
+				return nil, fmt.Errorf("gagal list object: %w", err)
 			}
 
-			results = append(results, FileItem{
-				Key:            key,
-				Size:           aws.ToInt64(obj.Size),
-				LastModified:   aws.ToTime(obj.LastModified),
-				ChecksumSHA256: checksum,
-				URL:            req.URL,
-			})
-		}
-	}
+			for _, obj := range page.Contents {
+				key := aws.ToString(obj.Key)
+				if strings.HasSuffix(key, "/") {
+					continue
+				}
 
-	return results, nil
+				var checksum string
+				if head, err := c.s3Client.HeadObject(ctx, &s3.HeadObjectInput{
+					Bucket:       aws.String(targetBucket),
+					Key:          aws.String(key),
+					ChecksumMode: types.ChecksumModeEnabled,
+				}); err == nil {
+					checksum = aws.ToString(head.ChecksumSHA256)
+				}
+
+				req, err := c.presignClient.PresignGetObject(ctx, &s3.GetObjectInput{
+					Bucket: aws.String(targetBucket),
+					Key:    aws.String(key),
+				}, s3.WithPresignExpires(expires))
+				if err != nil {
+					return nil, fmt.Errorf("gagal generate URL (%s): %w", key, err)
+				}
+
+				results = append(results, FileItem{
+					Key:            key,
+					Size:           aws.ToInt64(obj.Size),
+					LastModified:   aws.ToTime(obj.LastModified),
+					ChecksumSHA256: checksum,
+					URL:            req.URL,
+				})
+			}
+		}
+
+		return results, nil
+	})
 }
 
 func (c *Client) VerifyChecksum(ctx context.Context, key string, expectedChecksum string) (*VerifyResult, error) {
@@ -293,54 +311,58 @@ func (c *Client) VerifyChecksum(ctx context.Context, key string, expectedChecksu
 }
 
 func (c *Client) GetUsage(ctx context.Context, allBuckets bool) (*UsageInfo, error) {
-	limitBytes := c.maxStorageBytes
-	if limitBytes <= 0 {
-		limitBytes = DefaultFreeLimitBytes
-	}
+	resKey := fmt.Sprintf("usage:%t", allBuckets)
 
-	buckets := []string{c.bucket}
-	if allBuckets {
-		listOut, err := c.s3Client.ListBuckets(ctx, &s3.ListBucketsInput{})
-		if err != nil {
-			return nil, fmt.Errorf("gagal mengambil daftar bucket: %w", err)
+	return storagecache.GetOrLoad(ctx, c.cache, c.bucket, resKey, 30*time.Second, func() (*UsageInfo, error) {
+		limitBytes := c.maxStorageBytes
+		if limitBytes <= 0 {
+			limitBytes = DefaultFreeLimitBytes
 		}
-		buckets = nil
-		for _, b := range listOut.Buckets {
-			buckets = append(buckets, aws.ToString(b.Name))
-		}
-	}
 
-	var totalBytes int64
-	var totalObjects int
-
-	for _, bName := range buckets {
-		paginator := s3.NewListObjectsV2Paginator(c.s3Client, &s3.ListObjectsV2Input{
-			Bucket: aws.String(bName),
-		})
-		for paginator.HasMorePages() {
-			page, err := paginator.NextPage(ctx)
+		buckets := []string{c.bucket}
+		if allBuckets {
+			listOut, err := c.s3Client.ListBuckets(ctx, &s3.ListBucketsInput{})
 			if err != nil {
-				return nil, fmt.Errorf("gagal menghitung ukuran bucket (%s): %w", bName, err)
+				return nil, fmt.Errorf("gagal mengambil daftar bucket: %w", err)
 			}
-			for _, obj := range page.Contents {
-				totalBytes += aws.ToInt64(obj.Size)
-				totalObjects++
+			buckets = nil
+			for _, b := range listOut.Buckets {
+				buckets = append(buckets, aws.ToString(b.Name))
 			}
 		}
-	}
 
-	remaining := limitBytes - totalBytes
-	if remaining < 0 {
-		remaining = 0
-	}
+		var totalBytes int64
+		var totalObjects int
 
-	return &UsageInfo{
-		TotalObjects:   totalObjects,
-		UsedBytes:      totalBytes,
-		LimitBytes:     limitBytes,
-		RemainingBytes: remaining,
-		UsedMB:         float64(totalBytes) / 1_000_000,
-		RemainingMB:    float64(remaining) / 1_000_000,
-		UsagePercent:   (float64(totalBytes) / float64(limitBytes)) * 100,
-	}, nil
+		for _, bName := range buckets {
+			paginator := s3.NewListObjectsV2Paginator(c.s3Client, &s3.ListObjectsV2Input{
+				Bucket: aws.String(bName),
+			})
+			for paginator.HasMorePages() {
+				page, err := paginator.NextPage(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("gagal menghitung ukuran bucket (%s): %w", bName, err)
+				}
+				for _, obj := range page.Contents {
+					totalBytes += aws.ToInt64(obj.Size)
+					totalObjects++
+				}
+			}
+		}
+
+		remaining := limitBytes - totalBytes
+		if remaining < 0 {
+			remaining = 0
+		}
+
+		return &UsageInfo{
+			TotalObjects:   totalObjects,
+			UsedBytes:      totalBytes,
+			LimitBytes:     limitBytes,
+			RemainingBytes: remaining,
+			UsedMB:         float64(totalBytes) / 1_000_000,
+			RemainingMB:    float64(remaining) / 1_000_000,
+			UsagePercent:   (float64(totalBytes) / float64(limitBytes)) * 100,
+		}, nil
+	})
 }
