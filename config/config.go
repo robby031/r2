@@ -10,21 +10,15 @@ import (
 )
 
 type AppConfig struct {
-	Port    string
 	Storage storage.StorageConfig
 }
 
 func Load() AppConfig {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
 
 	rawMaxBytes := strings.NewReplacer(".", "", "_", "", ",", "").Replace(os.Getenv("MAX_STORAGE_BYTES"))
 	maxStorage, _ := strconv.ParseInt(strings.TrimSpace(rawMaxBytes), 10, 64)
 
 	return AppConfig{
-		Port: port,
 		Storage: storage.StorageConfig{
 			AccountID:       os.Getenv("ACCOUNT_ID"),
 			AccessKeyID:     os.Getenv("ACCESS_KEY"),
